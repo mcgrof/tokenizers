@@ -9,6 +9,7 @@ struct Merge {
     pos: usize,
     rank: u32,
     new_id: u32,
+    multiword: bool,
 }
 
 impl PartialEq for Merge {
@@ -159,7 +160,12 @@ impl Word {
         changes
     }
 
-    pub(super) fn merge_all(&mut self, merges: &AHashMap<Pair, (u32, u32)>, dropout: Option<f32>) {
+    pub(super) fn merge_all(
+        &mut self,
+        merges: &AHashMap<Pair, (u32, u32)>,
+        dropout: Option<f32>,
+        vocab_r: &AHashMap<u32, String>,
+    ) {
         let mut queue = QuaternaryHeap::with_capacity(self.symbols.len());
         let mut skip = Vec::with_capacity(queue.len());
 
@@ -169,16 +175,25 @@ impl Word {
                 .enumerate()
                 .filter_map(|(index, window)| {
                     let pair = (window[0].c, window[1].c);
-                    merges.get(&pair).map(|m| Merge {
-                        pos: index,
-                        rank: m.0,
-                        new_id: m.1,
+                    merges.get(&pair).map(|m| {
+                        // Check if right token starts with Ġ (multiword indicator)
+                        let multiword = vocab_r
+                            .get(&pair.1)
+                            .map_or(false, |token| token.starts_with("Ġ"));
+
+                        Merge {
+                            pos: index,
+                            rank: m.0,
+                            new_id: m.1,
+                            multiword,
+                        }
                     })
                 }),
         );
 
         while let Some(top) = queue.pop() {
-            if dropout.map(|d| rng().random::<f32>() < d).unwrap_or(false) {
+            // Conditional dropout: only drop multiword tokens
+            if dropout.map(|d| rng().random::<f32>() < d).unwrap_or(false) && top.multiword {
                 skip.push(top);
             } else {
                 // Re-insert the skipped elements
@@ -221,10 +236,14 @@ impl Word {
                     let prev_symbol = self.symbols[prev];
                     let new_pair = (prev_symbol.c, current.c);
                     if let Some((rank, new_id)) = merges.get(&new_pair) {
+                        let multiword = vocab_r
+                            .get(&new_pair.1)
+                            .map_or(false, |token| token.starts_with("Ġ"));
                         queue.push(Merge {
                             pos: current.prev as usize,
                             rank: *rank,
                             new_id: *new_id,
+                            multiword,
                         });
                     }
                 }
@@ -235,10 +254,14 @@ impl Word {
                     let next_symbol = self.symbols[next];
                     let new_pair = (current.c, next_symbol.c);
                     if let Some((rank, new_id)) = merges.get(&new_pair) {
+                        let multiword = vocab_r
+                            .get(&new_pair.1)
+                            .map_or(false, |token| token.starts_with("Ġ"));
                         queue.push(Merge {
                             pos: top.pos,
                             rank: *rank,
                             new_id: *new_id,
+                            multiword,
                         });
                     }
                 }
