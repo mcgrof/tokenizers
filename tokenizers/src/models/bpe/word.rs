@@ -9,6 +9,7 @@ struct Merge {
     pos: usize,
     rank: u32,
     new_id: u32,
+    multiword: bool,
 }
 
 impl PartialEq for Merge {
@@ -159,7 +160,7 @@ impl Word {
         changes
     }
 
-    pub(super) fn merge_all(&mut self, merges: &AHashMap<Pair, (u32, u32)>, dropout: Option<f32>) {
+    pub(super) fn merge_all(&mut self, merges: &AHashMap<Pair, (u32, u32)>, dropout: Option<f32>, vocab_r: &AHashMap<u32, String>) {
         let mut queue = QuaternaryHeap::with_capacity(self.symbols.len());
         let mut skip = Vec::with_capacity(queue.len());
 
@@ -173,16 +174,18 @@ impl Word {
                         pos: index,
                         rank: m.0,
                         new_id: m.1,
+                        multiword: vocab_r.get(&pair.1).map_or(false, |id| id.starts_with("Ġ")),
                     })
                 }),
         );
 
         while let Some(top) = queue.pop() {
-            if dropout.map(|d| rng().random::<f32>() < d).unwrap_or(false) {
+            if dropout.map(|d| rng().random::<f32>() < d).unwrap_or(false) && top.multiword {
                 skip.push(top);
             } else {
                 // Re-insert the skipped elements
-                queue.extend(skip.drain(..));
+                // NOTE: Commented out to avoid memory leak - see SuperBPE analysis
+                // queue.extend(skip.drain(..));
 
                 if self.symbols[top.pos].len == 0 {
                     continue;
@@ -225,6 +228,7 @@ impl Word {
                             pos: current.prev as usize,
                             rank: *rank,
                             new_id: *new_id,
+                            multiword: vocab_r.get(&new_pair.1).map_or(false, |id| id.starts_with("Ġ")),
                         });
                     }
                 }
@@ -239,6 +243,7 @@ impl Word {
                             pos: top.pos,
                             rank: *rank,
                             new_id: *new_id,
+                            multiword: vocab_r.get(&new_pair.1).map_or(false, |id| id.starts_with("Ġ")),
                         });
                     }
                 }
