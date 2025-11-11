@@ -470,6 +470,42 @@ impl BpeTrainer {
         //
         self.update_progress(&progress, self.vocab_size, "Compute merges");
         let mut merges: Vec<(Pair, u32)> = vec![];
+
+        // SuperBPE: Two-stage training - load existing merges from merges.txt if available
+        if let Ok(file_content) = std::fs::read_to_string("merges.txt") {
+            for line in file_content.lines().skip(1) {
+                // Skip header
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() == 2 {
+                    let part_a = CompactString::from(parts[0]);
+                    let part_b = CompactString::from(parts[1]);
+
+                    // Get or create IDs for parts
+                    let id_a = *word_to_id.entry(part_a.clone()).or_insert_with(|| {
+                        let id = id_to_word.len() as u32;
+                        id_to_word.push(part_a.clone());
+                        id
+                    });
+                    let id_b = *word_to_id.entry(part_b.clone()).or_insert_with(|| {
+                        let id = id_to_word.len() as u32;
+                        id_to_word.push(part_b.clone());
+                        id
+                    });
+
+                    // Create merged token
+                    let merged = format!("{}{}", parts[0], parts[1]);
+                    let merged_id = *word_to_id
+                        .entry(CompactString::from(&merged))
+                        .or_insert_with(|| {
+                            let id = id_to_word.len() as u32;
+                            id_to_word.push(CompactString::from(&merged));
+                            id
+                        });
+
+                    merges.push(((id_a, id_b), merged_id));
+                }
+            }
+        }
         loop {
             // Stop as soon as we have a big enough vocabulary
             if word_to_id.len() >= self.vocab_size {
@@ -502,6 +538,18 @@ impl BpeTrainer {
 
             // Insert new token if it does not already exist
             let new_token = format!("{part_a}{part_b}");
+
+            // SuperBPE: Colon special-casing - skip :Ġ patterns
+            if new_token.contains(":Ġ") {
+                continue;
+            }
+
+            // SuperBPE: 4-word limit - skip tokens with more than 4 words
+            let num_words = new_token.split('Ġ').filter(|s| !s.is_empty()).count();
+            if num_words > 4 {
+                continue;
+            }
+
             let new_token_id = word_to_id
                 .get(&CompactString::from(&new_token))
                 .copied()
