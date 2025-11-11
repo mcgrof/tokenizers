@@ -422,6 +422,341 @@ impl BpeTrainer {
         word_counts: &AHashMap<CompactString, u64>,
         model: &mut BPE,
     ) -> Result<Vec<AddedToken>> {
+        let file = std::fs::File::open("merges.txt");
+
+        if file.is_ok() {
+            println!("Calling do_train_extend()");
+            return self.do_train_extend(word_counts, model);
+        } else {
+            println!("Calling do_train_original()");
+            return self.do_train_original(word_counts, model);
+        }
+    }
+
+    pub fn do_train_extend(
+        &self,
+        word_counts: &AHashMap<CompactString, u64>,
+        model: &mut BPE,
+    ) -> Result<Vec<AddedToken>> {
+        println!("In do_train_extend()");
+
+        // These are mappings between tokens and indices
+        let mut word_to_id: AHashMap<CompactString, u32> = AHashMap::with_capacity(self.vocab_size);
+        let mut id_to_word: Vec<CompactString> = Vec::with_capacity(self.vocab_size);
+        let max_token_length: usize = self.max_token_length.unwrap_or(usize::MAX);
+
+        // Read file merges.txt
+        use std::io::Read;
+        let mut file = std::fs::File::open("merges.txt").unwrap();
+        let mut contents = String::new();
+        file.read_to_string(&mut contents).unwrap();
+        let mut lines = contents.lines();
+        let mut merge_order: Vec<(String, String)> = Vec::new();
+
+        // Remove the first line, which contains the version number
+        lines.next();
+
+        // Loop over the remaining lines
+        for line in lines {
+            // Line is left and right half separated by a space
+            let mut split = line.split(' ');
+            // Add the merge to merge_order
+            merge_order.push((split.next().unwrap().to_string(), split.next().unwrap().to_string()));
+        }
+
+        let progress = self.setup_progress();
+
+        //
+        // 1. Add all special tokens to the vocabulary (internally modifies word_to_id and id_to_word)
+        //
+        println!("Step 1: Add special tokens");
+        self.add_special_tokens(&mut word_to_id, &mut id_to_word);
+
+        //
+        // 2. Compute the initial alphabet (internally modifies word_to_id and id_to_word)
+        //
+        println!("Step 2: Compute alphabet");
+        self.compute_alphabet(word_counts, &mut word_to_id, &mut id_to_word);
+
+        //
+        // 3. Tokenize words: turn real words into tokens based on the initial alphabet
+        //
+        println!("Step 3: Tokenize words");
+        self.update_progress(&progress, word_counts.len(), "Tokenize words");
+        let (mut words, counts) =
+            self.tokenize_words(word_counts, &mut word_to_id, &mut id_to_word, &progress);
+        self.finalize_progress(&progress, words.len());
+
+        //
+        // 4. Count pairs in words
+        //
+        println!("Step 4: Count pairs in words");
+        self.update_progress(&progress, words.len(), "Count pairs");
+        let (mut pair_counts, mut where_to_update) = self.count_pairs(&words, &counts, &progress);
+        // Insert them in the queue
+        let mut queue: AHashMap<Pair, Merge> = AHashMap::new();
+        where_to_update.drain().for_each(|(pair, pos)| {
+            let count = pair_counts[&pair];
+            if count > 0 {
+                let merge = Merge {
+                    pair,
+                    count: count as u64,
+                    pos
+                };
+                // add the merge to the queue
+                queue.insert(pair, merge);
+            }
+        });
+        self.finalize_progress(&progress, words.len());
+        println!("Length of queue: {}", queue.len());
+
+        //
+        // 5. Inherit all the existing merges in merge_order
+        //
+        println!("Step 5: Apply merges");
+        self.update_progress(&progress, merge_order.len(), "Compute existing merges");
+        let mut merges: Vec<(Pair, u32)> = vec![];
+
+        for (left, right) in &merge_order {
+            // If tokens from merge are not found in the given data
+            let left_compact = CompactString::from(left);
+            let right_compact = CompactString::from(right);
+
+            if !word_to_id.contains_key(&left_compact) || !word_to_id.contains_key(&right_compact) {
+                if !word_to_id.contains_key(&left_compact) {
+                    println!("{} not found in word_to_id", left);
+                }
+                if !word_to_id.contains_key(&right_compact) {
+                    println!("{} not found in word_to_id", right);
+                }
+                continue;
+            }
+
+            // Convert left and right into a Pair using word_to_id
+            let left_id = word_to_id.get(&left_compact).unwrap();
+            let right_id = word_to_id.get(&right_compact).unwrap();
+            let override_pair = (*left_id, *right_id);
+
+            if !queue.contains_key(&override_pair) {
+                println!("{} + {} not found in queue", left, right);
+                continue;
+            }
+
+            let mut top: Merge = queue.remove(&override_pair).unwrap();
+            top.count = pair_counts[&top.pair] as u64;
+
+            let part_a = &id_to_word[top.pair.0 as usize];
+            let mut part_b = id_to_word[top.pair.1 as usize].as_str();
+
+            // Build new token
+            if let Some(prefix) = &self.continuing_subword_prefix {
+                if let Some(rest) = part_b.strip_prefix(prefix) {
+                    part_b = rest;
+                }
+            }
+            let new_token = format!("{}{}", part_a, part_b);
+
+            // Insert new token if it does not already exist
+            let new_token_compact = CompactString::from(&new_token);
+            let new_token_id = word_to_id
+                .get(&new_token_compact)
+                .copied()
+                .unwrap_or(id_to_word.len() as u32);
+            if !word_to_id.contains_key(&new_token_compact) {
+                id_to_word.push(new_token_compact.clone());
+                word_to_id.insert(new_token_compact, new_token_id);
+            }
+            merges.push((top.pair, new_token_id));
+
+            // Merge the new pair in every word
+            let pos: &AHashSet<usize> = &top.pos;
+            let words_len = words.len();
+            struct WordPtr(*mut Word);
+            unsafe impl Sync for WordPtr {}
+            let word_start = WordPtr(words.as_mut_ptr());
+
+            let changes = pos
+                .maybe_par_iter()
+                .flat_map(|&i| {
+                    unsafe {
+                        assert!(i < words_len);
+                        let word = word_start.0.add(i);
+                        (*word)
+                            .merge(top.pair.0, top.pair.1, new_token_id, max_token_length)
+                            .into_iter()
+                            .map(|c| (c, i))
+                            .collect::<Vec<_>>()
+                    }
+                })
+                .collect::<Vec<_>>();
+
+            // Introduce new formed pairs
+            for ((pair, change), iw) in changes {
+                let count = change * counts[iw] as i32;
+                *pair_counts.entry(pair).or_default() += count;
+                if change > 0 {
+                    where_to_update.entry(pair).or_default().insert(iw);
+                }
+            }
+            where_to_update.drain().for_each(|(pair, pos)| {
+                let count = pair_counts[&pair];
+                if count > 0 {
+                    queue.insert(pair, Merge {
+                        pair,
+                        count: count as u64,
+                        pos,
+                    });
+                }
+            });
+
+            if let Some(p) = &progress {
+                p.inc(1);
+            }
+        }
+        self.finalize_progress(&progress, merges.len());
+
+        // print length of merges
+        println!("Length of merges: {}", merges.len());
+
+        //
+        // 6. Add new merges
+        //
+        println!("Step 6: Do new merges");
+        self.update_progress(&progress, self.vocab_size, "Compute new merges");
+        // currently queue is AHashMap<Pair, Merge>
+        // we want to transform it to OctonaryHeap while keeping the same entries
+        let mut queue: OctonaryHeap<Merge> = queue.into_iter().map(|(_, v)| v).collect();
+
+        loop {
+            // Stop as soon as we have a big enough vocabulary
+            if word_to_id.len() >= self.vocab_size {
+                break;
+            }
+
+            let Some(mut top) = queue.pop() else {
+                break;
+            };
+
+            if top.count != pair_counts[&top.pair] as u64 {
+                top.count = pair_counts[&top.pair] as u64;
+                queue.push(top);
+                continue;
+            }
+
+            if top.count < 1 || self.min_frequency > top.count {
+                break;
+            }
+
+            let part_a = &id_to_word[top.pair.0 as usize];
+            let mut part_b = id_to_word[top.pair.1 as usize].as_str();
+
+            // Build new token
+            if let Some(prefix) = &self.continuing_subword_prefix {
+                if let Some(rest) = part_b.strip_prefix(prefix) {
+                    part_b = rest;
+                }
+            }
+            let new_token = format!("{}{}", part_a, part_b);
+
+            // special case : by not allowing any tokens that contain :Ġ
+            if new_token.contains(":Ġ") {
+                println!("Skipping merge {} {} because of : special-casing", part_a, part_b);
+                continue;
+            }
+
+            // skip any multi-word tokens consisting of n or more Ġ which are not consecutive
+            let num_words = new_token.split("Ġ").filter(|s| !s.is_empty()).count();
+            if num_words > 4 {
+                println!("Skipping merge {} {} because it has {} words", part_a, part_b, num_words);
+                continue;
+            }
+
+            // Insert new token if it does not already exist
+            let new_token_compact = CompactString::from(&new_token);
+            let new_token_id = word_to_id
+                .get(&new_token_compact)
+                .copied()
+                .unwrap_or(id_to_word.len() as u32);
+            if !word_to_id.contains_key(&new_token_compact) {
+                id_to_word.push(new_token_compact.clone());
+                word_to_id.insert(new_token_compact, new_token_id);
+            }
+            merges.push((top.pair, new_token_id));
+
+            // Merge the new pair in every word
+            let pos: &AHashSet<usize> = &top.pos;
+            let words_len = words.len();
+            struct WordPtr(*mut Word);
+            unsafe impl Sync for WordPtr {}
+            let word_start = WordPtr(words.as_mut_ptr());
+
+            let changes = pos
+                .maybe_par_iter()
+                .flat_map(|&i| {
+                    unsafe {
+                        assert!(i < words_len);
+                        let word = word_start.0.add(i);
+                        (*word)
+                            .merge(top.pair.0, top.pair.1, new_token_id, max_token_length)
+                            .into_iter()
+                            .map(|c| (c, i))
+                            .collect::<Vec<_>>()
+                    }
+                })
+                .collect::<Vec<_>>();
+
+            // Introduce new formed pairs
+            for ((pair, change), iw) in changes {
+                let count = change * counts[iw] as i32;
+                *pair_counts.entry(pair).or_default() += count;
+                if change > 0 {
+                    where_to_update.entry(pair).or_default().insert(iw);
+                }
+            }
+            where_to_update.drain().for_each(|(pair, pos)| {
+                let count = pair_counts[&pair];
+                if count > 0 {
+                    queue.push(Merge {
+                        pair,
+                        count: count as u64,
+                        pos,
+                    });
+                }
+            });
+
+            if let Some(p) = &progress {
+                p.inc(1);
+            }
+        }
+        self.finalize_progress(&progress, merges.len());
+
+        // Transfer new vocab & options to model
+        model.vocab = word_to_id
+            .into_iter()
+            .map(|(_key, val)| (id_to_word[val as usize].to_string(), val))
+            .collect();
+        model.vocab_r = model
+            .vocab
+            .iter()
+            .map(|(key, val)| (*val, key.to_owned()))
+            .collect();
+        model.merges = merges
+            .into_iter()
+            .enumerate()
+            .map(|(i, (pair, new_token_id))| (pair, (i as u32, new_token_id)))
+            .collect();
+
+        model.continuing_subword_prefix = self.continuing_subword_prefix.clone();
+        model.end_of_word_suffix = self.end_of_word_suffix.clone();
+
+        Ok(self.special_tokens.clone())
+    }
+
+    pub fn do_train_original(
+        &self,
+        word_counts: &AHashMap<CompactString, u64>,
+        model: &mut BPE,
+    ) -> Result<Vec<AddedToken>> {
         let mut word_to_id: AHashMap<CompactString, u32> = AHashMap::with_capacity(self.vocab_size);
         let mut id_to_word: Vec<CompactString> = Vec::with_capacity(self.vocab_size);
         let max_token_length: usize = self.max_token_length.unwrap_or(usize::MAX);
